@@ -291,6 +291,16 @@
       "price": 13.835,
       "comm": 0,
       "notes": ""
+    },
+    {
+      "type": "buy",
+      "date": "2026-12-07",
+      "ticker": "NVDA",
+      "company": "NVIDIA",
+      "qty": 21,
+      "price": 129.74,
+      "comm": 0,
+      "notes": ""
     }
   ]
 }
