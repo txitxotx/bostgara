@@ -184,6 +184,11 @@ td{padding:9px 10px;white-space:nowrap}
 .tr-hist-table tr:hover td{background:rgba(255,255,255,.02)}
 .tr-del{background:transparent;border:none;cursor:pointer;color:var(--mut);font-size:.85rem;padding:2px 5px;border-radius:4px;transition:color .15s}
 .tr-del:hover{color:var(--red)}
+.tr-sell{background:rgba(255,71,87,.08);border:1px solid rgba(255,71,87,.35);color:var(--red);font:600 .64rem 'DM Mono',monospace;letter-spacing:.04em;padding:4px 10px;border-radius:5px;cursor:pointer;margin-right:4px;transition:background .15s;white-space:nowrap}
+.tr-sell:hover{background:rgba(255,71,87,.18)}
+.tr-sell-info{display:none;font-size:.68rem;line-height:1.7;padding:9px 12px;background:var(--s2);border:1px solid var(--bd);border-radius:8px;margin-bottom:10px}
+.tr-sell-info b{color:var(--txt)}
+.tr-sell-all{background:transparent;border:1px solid var(--bd);color:var(--acc3);font:500 .62rem 'DM Mono',monospace;padding:2px 8px;border-radius:4px;cursor:pointer;margin-left:6px}
 .tr-empty{text-align:center;padding:30px;color:var(--mut);font-size:.73rem}
 /* ── PANEL GESTIÓN ─────────────────────────────────────── */
 .mg-tip{font-size:.68rem;color:var(--mut);line-height:1.7;padding:12px 16px;background:rgba(74,158,255,.06);border:1px solid rgba(74,158,255,.15);border-radius:8px;margin-bottom:18px}
@@ -1273,10 +1278,11 @@ body.privacy #trPosTable{
     <div class="mg-field" style="margin-bottom:10px"><label>Notas</label>
       <input type="text" id="trNotes" placeholder="Opcional" style="background:var(--s3);border:1px solid var(--bd);border-radius:6px;color:var(--txt);font-family:'DM Mono',monospace;font-size:.74rem;padding:7px 9px;outline:none;width:100%">
     </div>
+    <div id="trSellInfo" class="tr-sell-info"></div>
     <div id="trModalError" style="display:none;font-size:.69rem;color:var(--red);padding:7px 11px;background:rgba(255,71,87,.07);border-radius:6px;border:1px solid rgba(255,71,87,.22);margin-bottom:10px"></div>
     <div class="modal-btns">
       <button class="mbtn cancel" onclick="closeTradeModal()">Cancelar</button>
-      <button class="mbtn apply" onclick="saveTrade()">Guardar operación</button>
+      <button class="mbtn apply" id="trSaveBtn" onclick="saveTrade()">Guardar operación</button>
     </div>
   </div>
 </div>
@@ -2140,7 +2146,12 @@ async function loadAll(){
   try{
     await Promise.allSettled([loadCryptos(),loadFunds(),loadStocks()]);
     S.lastUpdate=new Date();computeAndRender();
-    setStatus('live',`Tiempo real · ${S.lastUpdate.toLocaleTimeString('es-ES')}`);
+    const fErr=(S.fundErrs||[]).length,fTot=S.fundTotal||0;
+    if(fErr&&fTot){
+      // Antes decía "Tiempo real" aunque fallaran todos los fondos
+      setStatus('err',`⚠ ${fErr}/${fTot} fondos sin precio (se usa el de coste) · ${S.lastUpdate.toLocaleTimeString('es-ES')}`);
+      console.warn('[fondos] sin precio:',S.fundErrs.join(', '),'→ diagnóstico: /api/morningstar?action=debug');
+    } else setStatus('live',`Tiempo real · ${S.lastUpdate.toLocaleTimeString('es-ES')}`);
   }catch(e){setStatus('err','Error parcial – usando datos en caché');computeAndRender();}
   S.loading=false;btn.classList.remove('spin');btn.innerHTML='↻ Actualizar precios';
 }
@@ -2162,20 +2173,23 @@ async function loadFunds(){
   for(const a of ASSETS.filter(x=>x.src==='ms')){
     if(!seen.has(a.isin)){seen.add(a.isin);funds.push(a);}
   }
+  S.fundErrs=[];S.fundTotal=funds.length;
   for(let i=0;i<funds.length;i+=4)
     await Promise.allSettled(funds.slice(i,i+4).map(loadFund));
 }
 
 async function loadFund(a){
   try{
-    const r=await fetch(`/api/morningstar?action=nav&isin=${a.isin}`);
-    if(!r.ok)throw new Error(r.status);const d=await r.json();
-    if(d.nav){
-      // Aplicar el precio a TODOS los activos con el mismo ISIN
-      for(const asset of ASSETS.filter(x=>x.isin===a.isin))
-        S.prices[asset.id]={nav:d.nav,d1:d.change1d||0,ok:true};
-    }
-  }catch(e){console.warn(`[MS ${a.isin}]`,e.message);}
+    const r=await fetch(`/api/morningstar?action=nav&isin=${encodeURIComponent(a.isin)}`);
+    let d={};try{d=await r.json();}catch(_){}
+    if(!r.ok)throw new Error('HTTP '+r.status+(d.error?' · '+d.error:''));
+    if(!(d.nav>0))throw new Error('respuesta sin precio');
+    // Aplicar el precio a TODOS los activos con el mismo ISIN
+    for(const asset of ASSETS.filter(x=>x.isin===a.isin))
+      S.prices[asset.id]={nav:d.nav,d1:d.change1d||0,ok:true,date:d.date,src:d.source,stale:!!d.stale};
+    if(d.stale)console.warn(`[fondo ${a.isin}] precio antiguo (${d.date}) vía ${d.source}`);
+    return true;
+  }catch(e){console.warn(`[fondo ${a.isin} · ${a.name}]`,e.message);S.fundErrs.push(a.name);return false;}
 }
 
 
@@ -3765,9 +3779,14 @@ function trSave_storage(){ try{ localStorage.setItem('tr_trades', JSON.stringify
 function trLoad_storage(){ try{ const d=localStorage.getItem('tr_trades'); if(d) TR_TRADES=JSON.parse(d); }catch(e){} }
 
 // Calcular posiciones abiertas desde el historial de operaciones
+// Operaciones en orden cronológico (estable: mismo día respeta el orden de alta).
+// Sin esto, una venta registrada antes que una compra anterior en fecha
+// calculaba mal el coste medio y el P&L realizado.
+function trSorted(){ return [...TR_TRADES].sort((a,b)=>String(a.date).localeCompare(String(b.date))); }
+
 function trCalcPositions(){
   const pos = {};
-  for(const t of TR_TRADES){
+  for(const t of trSorted()){
     const k = t.ticker.toUpperCase();
     if(!pos[k]) pos[k] = {ticker:k, company:t.company||k, shares:0, cost:0, realizedPnl:0, trades:[]};
     const p = pos[k];
@@ -3814,7 +3833,7 @@ function trCalcSummary(positions){
 
 function trCalcPositionsAll(){
   const pos = {};
-  for(const t of TR_TRADES){
+  for(const t of trSorted()){
     const k = t.ticker.toUpperCase();
     if(!pos[k]) pos[k] = {ticker:k, company:t.company||k, shares:0, cost:0, realizedPnl:0};
     const p = pos[k];
@@ -3887,7 +3906,7 @@ function renderTrading(){
             <td style="color:${pc}">${p.pnl>=0?'+':''}${f(p.pnl)}</td>
             <td style="color:${pc}">${p.pnlPct>=0?'+':''}${p.pnlPct.toFixed(2)}%</td>
             <td><div style="font-size:.68rem">${weight}%</div><div class="tr-pos-bar"><div class="tr-pos-fill" style="width:${barPct}%;background:${barColor}"></div></div></td>
-            <td><button class="tr-del" onclick="trEditPos('${p.ticker}')" title="Ver operaciones">📋</button></td>
+            <td style="white-space:nowrap"><button class="tr-sell" onclick="trSellPos('${p.ticker}')" title="Registrar venta de ${p.ticker}">Vender</button><button class="tr-del" onclick="trEditPos('${p.ticker}')" title="Ver operaciones">📋</button></td>
           </tr>`;
         }).join('')}</tbody>
       </table>`;
@@ -4085,7 +4104,9 @@ function trSyncToAssets(){
 // Modal nueva operación
 function openTradeModal(prefill){
   document.getElementById('tradeModal').classList.add('open');
-  document.getElementById('trModalTitle').textContent = prefill ? '✏️ Editar Operación' : '➕ Nueva Operación';
+  const isSell = prefill?.type === 'sell';
+  document.getElementById('trModalTitle').textContent = isSell ? '🔴 Vender ' + (prefill.ticker||'') : (prefill ? '✏️ Editar Operación' : '➕ Nueva Operación');
+  document.getElementById('trSaveBtn').textContent = isSell ? 'Registrar venta' : 'Guardar operación';
   document.getElementById('trModalError').style.display='none';
   // Fecha de hoy por defecto
   document.getElementById('trDate').value = prefill?.date || new Date().toISOString().slice(0,10);
@@ -4096,8 +4117,73 @@ function openTradeModal(prefill){
   document.getElementById('trPrice').value = prefill?.price || '';
   document.getElementById('trComm').value = prefill?.comm || '0';
   document.getElementById('trNotes').value = prefill?.notes || '';
+  trUpdateSellInfo();
 }
 function closeTradeModal(){ document.getElementById('tradeModal').classList.remove('open'); }
+
+// ── VENTA ────────────────────────────────────────────────
+// Acciones en cartera de un ticker a una fecha dada (inclusive), en orden cronológico
+function trSharesAt(ticker, date){
+  const k = String(ticker||'').toUpperCase(); let sh = 0;
+  for(const t of trSorted()){
+    if(String(t.ticker).toUpperCase()!==k) continue;
+    if(date && t.date > date) break;
+    sh += t.type==='buy' ? t.qty : -t.qty;
+  }
+  return Math.max(0, sh);
+}
+
+// Botón "Vender" de cada posición abierta: abre el modal ya rellenado
+function trSellPos(ticker){
+  const positions = trCalcPositions();
+  trCalcSummary(positions);                 // rellena p.nav con el precio actual
+  const p = positions.find(x=>x.ticker===String(ticker).toUpperCase());
+  if(!p) return;
+  openTradeModal({
+    type:'sell', date:new Date().toISOString().slice(0,10),
+    ticker:p.ticker, company:p.company,
+    qty:+p.shares.toFixed(6),
+    price:p.nav>0 ? +p.nav.toFixed(4) : '',
+    comm:0, notes:''
+  });
+}
+
+// Resumen en vivo dentro del modal cuando es una venta
+function trUpdateSellInfo(){
+  const box = document.getElementById('trSellInfo'); if(!box) return;
+  const type = document.getElementById('trType').value;
+  const ticker = document.getElementById('trTicker').value.trim().toUpperCase();
+  if(type!=='sell' || !ticker){ box.style.display='none'; return; }
+  const date = document.getElementById('trDate').value;
+  const qty = parseFloat(document.getElementById('trQty').value);
+  const price = parseFloat(document.getElementById('trPrice').value);
+  const comm = parseFloat(document.getElementById('trComm').value)||0;
+  const p = trCalcPositions().find(x=>x.ticker===ticker);
+  if(!p){
+    box.innerHTML = `<span style="color:var(--red)">No tienes posición abierta en <b>${ticker}</b>.</span>`;
+    box.style.display='block'; return;
+  }
+  const avg = trAvg(p);
+  const avail = date ? trSharesAt(ticker, date) : p.shares;
+  const fmtQ = n => n.toLocaleString('es-ES',{maximumFractionDigits:4});
+  let html = `Disponibles: <b>${fmtQ(p.shares)}</b> acc.<button class="tr-sell-all" type="button" onclick="document.getElementById('trQty').value=${+p.shares.toFixed(6)};trUpdateSellInfo()">Todo</button>`
+           + ` · Precio medio: <b>${fp(avg)}</b>`;
+  if(date && avail + 1e-6 < p.shares) html += `<br><span style="color:var(--yel)">A fecha ${date} solo tenías ${fmtQ(avail)} acc.</span>`;
+  if(qty>0 && price>0){
+    const pnl = (price - avg) * qty - comm;
+    const pct = avg>0 ? (price/avg - 1)*100 : 0;
+    const resto = p.shares - qty;
+    html += `<br>Importe venta: <b>${f(qty*price - comm,2)}</b> · P&L realizado estimado: `
+          + `<b style="color:${pnl>=0?'var(--acc)':'var(--red)'}">${pnl>=0?'+':''}${f(pnl,2)} (${pct>=0?'+':''}${pct.toFixed(2)}%)</b>`
+          + `<br>${resto > 1e-6 ? 'Te quedarán <b>'+fmtQ(resto)+'</b> acc.' : '<b>Cierras la posición completa.</b>'}`
+          + `<div style="color:var(--mut);margin-top:3px">P&L por coste medio. Para Hacienda el informe fiscal lo recalcula por FIFO.</div>`;
+  }
+  box.innerHTML = html; box.style.display='block';
+}
+document.addEventListener('input', e=>{
+  if(['trType','trTicker','trDate','trQty','trPrice','trComm'].includes(e.target?.id)) trUpdateSellInfo();
+});
+document.addEventListener('change', e=>{ if(e.target?.id==='trType') trUpdateSellInfo(); });
 
 function saveTrade(){
   const errEl = document.getElementById('trModalError');
@@ -4116,6 +4202,16 @@ function saveTrade(){
   if(!ticker) errs.push('Ticker requerido');
   if(isNaN(qty)||qty<=0) errs.push('Número de acciones inválido');
   if(isNaN(price)||price<=0) errs.push('Precio inválido');
+  if(!errs.length && type==='sell'){
+    const held = trCalcPositions().find(x=>x.ticker===ticker);
+    const tol = 1e-6;
+    if(!held) errs.push('No tienes posición abierta en '+ticker);
+    else {
+      if(qty > held.shares + tol) errs.push(`Solo tienes ${held.shares.toLocaleString('es-ES',{maximumFractionDigits:4})} acciones de ${ticker}`);
+      const atDate = trSharesAt(ticker, date);
+      if(qty > atDate + tol) errs.push(`A fecha ${date} solo tenías ${atDate.toLocaleString('es-ES',{maximumFractionDigits:4})} acciones (¿fecha anterior a la compra?)`);
+    }
+  }
   if(errs.length){errEl.textContent=errs.join(' · ');errEl.style.display='block';return;}
 
   TR_TRADES.push({type, date, ticker, company, qty, price, comm, notes});
@@ -4941,6 +5037,7 @@ const TXN_PID_MAP = {
   '0P0001CLDM': 'fsp500',
   '0P0001CLDK': 'fworld',
   'F000016A7V': 'cobas',       // Cobas Internacional FI Clase D
+  '0P0001LFVO': 'cobas',       // Cobas (ticker que exporta Portfolio Performance)
   '0P00000DQZ': null,          // Bolsalíder — vendido, ignorar en TXS activos
   // EPSV
   '0P0001L8YS': 'bskbl',
