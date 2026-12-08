@@ -7,30 +7,10 @@
 export const config = { maxDuration: 300 };
 
 import { putFile } from '../lib/github.js';
+import { FUNDS, getFundHistory } from '../lib/fund-prices.js';
 
-// ─────────────────────────────────────────────────────────────────────────────
-// TABLA FONDOS: ISIN → { pid, sfx }  (idéntica a api/morningstar.js)
-// ─────────────────────────────────────────────────────────────────────────────
-const FUNDS = {
-  'ES0157640006': { pid: '0P0001R4YK', sfx: 'FOESP$$ALL' }, // RF Horizonte 2027
-  'ES0157639008': { pid: 'F00000Z653',  sfx: 'FOESP$$ALL' }, // RF Flexible A
-  'ES0121776035': { pid: 'F0GBR04DNI', sfx: 'FOESP$$ALL' }, // Constantfons
-  'ES0164839005': { pid: 'F00001GJDK', sfx: 'FOESP$$ALL' }, // Zebra US Small Caps A
-  'ES0164838007': { pid: 'F0000173VQ', sfx: 'FOESP$$ALL' }, // Value Minus Growth A
-  'ES0157642002': { pid: '0P0001TFN9', sfx: 'FOESP$$ALL' }, // V.I.F.
-  'ES0113319034': { pid: 'F0GBR04DOJ', sfx: 'FOESP$$ALL' }, // Small Caps A
-  'ES0141113037': { pid: 'F0GBR06FL7', sfx: 'FOESP$$ALL' }, // Japon A
-  'ES0143597005': { pid: 'F00001DJ06', sfx: 'FOESP$$ALL' }, // Global Equity DS A
-  'ES0140628035': { pid: 'F0GBR04DOB', sfx: 'FOESP$$ALL' }, // Emergentfond
-  'ES0157638000': { pid: 'F00000SRXI', sfx: 'FOESP$$ALL' }, // 300 Places Worldwide A
-  'LU0625737910': { pid: '0P0000TOUY', sfx: 'FOLUX$$ALL' }, // Pictet China Index P EUR
-  'IE00BYX5MX67': { pid: '0P0001CLDM', sfx: 'FOIRL$$ALL' }, // Fidelity S&P 500 P-EUR
-  'IE00BYX5NX33': { pid: '0P0001CLDK', sfx: 'FOIRL$$ALL' }, // Fidelity MSCI World P-EUR
-  'IE000QAZP7L2': { pid: '0P0001XF3Z', sfx: 'FOIRL$$ALL' }, // iShares EM Index S Acc EUR
-  'ES0119199018': { pid: 'F000016A7V', sfx: 'FOESP$$ALL' }, // Cobas Internacional FI Clase D
-  '0P0001L8Z8':   { pid: '0P0001L8Z8', sfx: 'FOESP$$ALL' }, // Baskepensiones RF Corto
-  '0P0001L8YS':   { pid: '0P0001L8YS', sfx: 'FOESP$$ALL' }, // Baskepensiones Bolsa Euro
-};
+// Tabla de fondos y descarga de precios: lib/fund-prices.js (compartida con
+// api/morningstar.js). Yahoo primero, Morningstar de respaldo.
 
 // Criptos: cgId -> par Kraken
 const CG_TO_KRAKEN = {
@@ -54,20 +34,12 @@ const BENCH_TICKERS = {
 // HELPERS
 // ─────────────────────────────────────────────────────────────────────────────
 const today    = () => new Date().toISOString().slice(0, 10);
-const msToDate = ms  => new Date(ms).toISOString().slice(0, 10);
 function startDate() {
   const d = new Date();
   d.setFullYear(d.getFullYear() - 4);
   return d.toISOString().slice(0, 10);
 }
 
-const MS_HEADERS = {
-  'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/122.0.0.0 Safari/537.36',
-  'Accept': 'application/json, text/plain, */*',
-  'Accept-Language': 'es-ES,es;q=0.9',
-  'Referer': 'https://www.morningstar.es/',
-  'Origin': 'https://www.morningstar.es',
-};
 const YF_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0.0.0 Safari/537.36';
 const TIMEOUT = 25000;
 
@@ -82,23 +54,16 @@ async function fetchT(url, options = {}) {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// MORNINGSTAR (directo)
+// FONDOS (Yahoo → Morningstar, vía lib/fund-prices.js)
 // ─────────────────────────────────────────────────────────────────────────────
 async function fetchFundHistory(isin) {
-  const fund = FUNDS[isin];
-  if (!fund) { console.warn(`[MS] sin mapeo: ${isin}`); return null; }
-  const msId = `${fund.pid}]2]0]${fund.sfx}`;
-  const url = `https://tools.morningstar.co.uk/api/rest.svc/timeseries_price/t92wz0sj7c` +
-    `?currencyId=EUR&idtype=Morningstar&frequency=daily&outputType=COMPACTJSON` +
-    `&startDate=${startDate()}&endDate=${today()}&id=${encodeURIComponent(msId)}`;
   try {
-    const r = await fetchT(url, { headers: MS_HEADERS });
-    if (!r.ok) { console.warn(`[MS] ${isin} HTTP ${r.status}`); return null; }
-    const data = await r.json();
-    if (!Array.isArray(data) || !data.length) return null;
-    return data.map(([ms, price]) => ({ date: msToDate(ms), nav: price }));
+    const r = await getFundHistory(isin, startDate(), { budgetMs: 15000 });
+    // 6 cifras significativas: suficiente para un valor liquidativo y
+    // reduce mucho el tamaño de snapshot.json
+    return r.history.map(p => ({ date: p.date, nav: +p.nav.toPrecision(6) }));
   } catch (e) {
-    console.warn(`[MS] ${isin}:`, e.message);
+    console.warn(`[FONDOS] ${isin}:`, e.message);
     return null;
   }
 }
@@ -247,7 +212,7 @@ export default async function handler(req, res) {
 
   const isins = Object.keys(FUNDS);
 
-  // 1. Fondos Morningstar (3 en paralelo, pausas entre lotes)
+  // 1. Fondos (Yahoo / Morningstar) (3 en paralelo, pausas entre lotes)
   for (let i = 0; i < isins.length; i += 3) {
     await Promise.allSettled(isins.slice(i, i+3).map(async isin => {
       const hist = await fetchFundHistory(isin);
