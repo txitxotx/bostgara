@@ -301,6 +301,16 @@
       "price": 129.74,
       "comm": 0,
       "notes": ""
+    },
+    {
+      "type": "buy",
+      "date": "2026-12-16",
+      "ticker": "MRL.MC",
+      "company": "MERLIN PROPERTIES SOCIMI",
+      "qty": 220,
+      "price": 10.91,
+      "comm": 0,
+      "notes": ""
     }
   ]
 }
